@@ -70,24 +70,25 @@ const MODEL_MAPPING = {
   'gpt-3.5-turbo': 'nvidia/nemotron-3-super-120b-a12b',
   'gpt-4': 'nvidia/nemotron-3-ultra-550b-a55b',
   'gpt-3.5': 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
-  'gpt-4-turbo': 'moonshotai/kimi-k3',
+  'gpt-4-turbo': 'nvidia/nemotron-3.5-super-vl-120b-a12b',
   'claude-3-opus': 'google/diffusiongemma-26b-a4b-it',
   'claude-3-sonnet': 'openai/gpt-oss-20b',
   'gemini-pro': 'nvidia/llama-3.1-nemotron-70b-instruct', 
   'gemini-turbo': 'nvidia/llama3-chatqa-1.5-70b',
   'gpt-3.5o': 'nvidia/nemotron-3.5-lightning-30b-a3b',
   'gpt-4-flash': 'deepseek-ai/deepseek-v4.1-flash',
-  'gpt-4o': 'deepseek-ai/deepseek-v4-pro-0813', // will be replaced by 4.1 pro when it releases, currently doesn't work
+  'gpt-4o': 'stepfun-ai/step-5-preview',
   'mistral': 'mistralai/mistral-large-2-instruct', 
   'mistral-turbo': 'nv-mistralai/mistral-nemo-12b-instruct',
   'mistral-pro': 'mistralai/mistral-7b-instruct-v0.3', 
-  'mistral-nemo': 'mistralai/mistral-nemotron',
   'mistral-fast': 'nvidia/mistral-nemo-minitron-8b-8k-instruct', 
   'google-light': 'google/gemma-4-31b-it',
   'google-lightest': 'meta/muse-glimmer-30b',
   'google-lighter': 'poolside/laguna-xs-2.1',
-  'glm-5.3': 'z-ai/glm-5.3',
-  'glm-flash': 'z-ai/glm-5-3-flash'
+  'glm-flash': 'z-ai/glm-5.3-flash',
+  'm3.1': 'minimaxai/minimax-m3.1-flash',
+  'kimi': 'moonshotai/kimi-k3.1-pro',
+  'mistral-large': 'mistralai/mistral-large-4-1t-a52b', // always the damn comma
 };
 
 // Used when an unrecognized alias is requested. Must point at a live model.
@@ -281,6 +282,294 @@ async function callWithFallback(baseRequest, models, enableThinking, clientReaso
 
   for (const model of attemptOrder) {
     const reasoningPayload = getReasoningPayload(model, enableThinking, clientReasoningEffort, hasTools);
+    const fullRequest = { ...baseRequest, model, ...reasoningPayload };
+
+    if (DEBUG_MODE) {
+      console.log(`[DEBUG] Attempting ${model} with reasoning payload:`, JSON.stringify(reasoningPayload), `(timeout: ${timeoutMs}ms)`);
+    }
+
+    try {
+      const res = await nim.post(
+        '/chat/completions',
+        fullRequest,
+        {
+          headers: {
+            Authorization: `Bearer ${NIM_API_KEY}`,
+            'Content-Type': 'application/json'
+          },
+          responseType: baseRequest.stream ? 'stream' : 'json',
+          timeout: timeoutMs
+        }
+      );
+      return { response: res, model };
+    } catch (err) {
+      lastError = err;
+      const status = err.response?.status;
+
+      console.warn(
+        `[FALLBACK] Model failed: ${model}`,
+        status,
+        err.response?.data?.error?.message || err.message
+      );
+      if (DEBUG_MODE) {
+        console.log(`[DEBUG] Full request body sent to ${model}:`, JSON.stringify(fullRequest));
+        console.log(`[DEBUG] Full upstream error response:`, JSON.stringify(err.response?.data || null));
+      }
+
+      // Same key for every attempt: a 401 means every remaining model would fail identically.
+      if (status === 401) {
+        throw err;
+      }
+
+      // 403: likely an access-tier issue, not a dead key — cooldown just this model.
+      if (status === 403) {
+        setCooldown(model, ACCESS_DENIED_COOLDOWN_MS);
+      }
+
+      // 429: rate limited — short cooldown.
+      if (status === 429) {
+        setCooldown(model, RATE_LIMIT_COOLDOWN_MS);
+      }
+    }
+  }
+
+  throw lastError || new Error('All models failed');
+}
+
+// ─── Routes ───────────────────────────────────────────────────────────────
+
+// Prevents a bare 403 (from the auth middleware) on root URL hits from a browser.
+app.get('/', (req, res) => {
+  res.type('html').send(`<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nim-to-openai-proxy</title>
+<style>
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #0b0f14;
+    color: #e6edf3;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    text-align: center;
+    padding: 24px;
+  }
+  .card { max-width: 480px; }
+  h1 { font-size: 1.3rem; margin: 0 0 0.75rem; }
+  p { color: #9aa7b2; line-height: 1.55; margin: 0.5rem 0; }
+  code { background: #161b22; padding: 2px 6px; border-radius: 4px; color: #7ee787; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <svg width="44" height="44" viewBox="0 0 24 24" fill="none" style="margin: 0 auto 14px; display: block;">
+      <circle cx="12" cy="12" r="11" stroke="#7ee787" stroke-width="1.5"/>
+      <path d="M7 12.5l3 3 6-6.5" stroke="#7ee787" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    </svg>
+    <h1>it's up.</h1>
+    <p>this proxies OpenAI-format chat requests to NVIDIA NIM. point any OpenAI-compatible client at it, pick a model with a plain alias (<code>gpt-4</code>, <code>mistral</code>, etc), and it handles model fallback, streaming, and each backend's own reasoning/thinking quirks for you.</p>
+    <p>it's an API, not a website: nothing lives at this root path.</p>
+    <p>send requests to <code>/v1/chat/completions</code> with an <code>Authorization: Bearer &lt;token&gt;</code> header.</p>
+    <p>status check, no token needed: <code>/health</code></p>
+    <p>bugs / questions: <a href="https://github.com/skywalker14017/nim-to-openai-proxy" style="color:#7ee787;">open an issue on GitHub</a> (docs are there too), or hit me up on Discord (i'll be faster there): <code>skywalker_1401</code></p>
+  </div>
+</body>
+</html>`);
+});
+
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok', version: '2.6.0' });
+});
+
+app.get('/v1/models', async (req, res) => {
+  if (req.query.live !== 'true') {
+    return res.json({
+      object: 'list',
+      data: Object.keys(MODEL_MAPPING).map(id => ({
+        id,
+        object: 'model',
+        created: Math.floor(Date.now() / 1000), // OpenAI spec expects Unix seconds
+        owned_by: 'nim-proxy'
+      }))
+    });
+  }
+
+  // Cross-checks every alias against NIM's live catalog on demand.
+  try {
+    const availableModels = await fetchLiveModelIds();
+    const data = Object.entries(MODEL_MAPPING).map(([id, backend]) => ({
+      id,
+      object: 'model',
+      created: Math.floor(Date.now() / 1000),
+      owned_by: 'nim-proxy',
+      backend,
+      available: availableModels.has(backend)
+    }));
+
+    res.json({
+      object: 'list',
+      data,
+      live_check: {
+        checked_at: new Date().toISOString(),
+        unavailable_aliases: data.filter(m => !m.available).map(m => m.id)
+      }
+    });
+  } catch (err) {
+    console.warn(`[MODELS] Live check failed: ${err.message}`);
+    res.status(502).json({
+      error: {
+        message: `Live model check against NIM failed: ${err.message}`,
+        type: 'live_check_error',
+        code: 502
+      }
+    });
+  }
+});
+
+app.post('/v1/chat/completions', async (req, res) => {
+  let streamEndedCleanly = false;
+  let upstreamStream = null;
+
+  try {
+    const { model, max_tokens, temperature, stream, reasoning_effort } = req.body;
+
+    let primaryModel = MODEL_MAPPING[model];
+    if (!primaryModel) {
+      console.warn(`[PROXY] Unknown model alias "${model}", falling back to default: ${DEFAULT_MODEL}`);
+      primaryModel = DEFAULT_MODEL;
+    }
+
+    // De-dupe: avoids retrying the same model twice if it's also in FALLBACK_MODELS.
+    const modelChain = [...new Set([primaryModel, ...FALLBACK_MODELS])];
+
+    // Forward all client fields except model (replaced per-attempt) and
+    // reasoning_effort (translated per-model by getReasoningPayload).
+    const { model: _droppedModel, reasoning_effort: _droppedReasoningEffort, ...forwardedFields } = req.body;
+
+    const baseRequest = {
+      ...forwardedFields,
+      temperature: temperature ?? 0.7,
+      max_tokens: Math.min(max_tokens ?? 2048, MAX_TOKENS_LIMIT),
+      stream: stream || false
+    };
+
+    const { response, model: usedModel } = await callWithFallback(
+      baseRequest,
+      modelChain,
+      ENABLE_THINKING_MODE,
+      reasoning_effort,
+      !!req.body.tools
+    );
+
+    upstreamStream = response.data;
+    console.log('[PROXY] Model used:', usedModel);
+
+    const inlineReasoning = req.headers['x-reasoning-format'] === 'inline';
+
+    if (stream) {
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
+
+      const decoder = new StringDecoder('utf8');
+      let buffer = '';
+      let reasoningOpen = false;
+      let doneSent = false;
+      let cleanedUp = false;
+      const normalizer = new StreamNormalizer(usedModel);
+      const toolRecovery = new ToolCallStreamRecovery();
+
+      const cleanup = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        if (upstreamStream) {
+          upstreamStream.removeAllListeners();
+        }
+        req.removeAllListeners('close');
+      };
+
+      const processLine = (line) => {
+        if (!line.startsWith('data: ')) return;
+
+        // Exact match avoids false-positiving on model output that happens
+        // to contain the literal substring "[DONE]".
+        if (line.trim() === 'data: [DONE]') {
+          if (!doneSent) {
+            safeWrite(res, 'data: [DONE]\n\n');
+            doneSent = true;
+          }
+          streamEndedCleanly = true;
+          return;
+        }
+
+        try {
+          const data = JSON.parse(line.slice(6));
+          const delta = data.choices?.[0]?.delta;
+
+          if (delta) {
+            const normalizedDelta = normalizer.processDelta(delta);
+            let clientContent = '';
+
+            if (SHOW_REASONING && inlineReasoning) {
+              if (normalizedDelta.reasoning && !reasoningOpen) {
+                clientContent += `<thinking>\n${normalizedDelta.reasoning}`;
+                reasoningOpen = true;
+              } else if (normalizedDelta.reasoning) {
+                clientContent += normalizedDelta.reasoning;
+              }
+
+              if (normalizedDelta.content && reasoningOpen) {
+                clientContent += `\n</thinking>\n\n${normalizedDelta.content}`;
+                reasoningOpen = false;
+              } else if (normalizedDelta.content) {
+                clientContent += normalizedDelta.content;
+              }
+            } else {
+              clientContent = normalizedDelta.content || '';
+            }
+
+            const { content: recoveredContent, toolCallDeltas } = toolRecovery.process(clientContent);
+            clientContent = recoveredContent;
+            if (toolCallDeltas.length > 0) {
+              delta.tool_calls = toolCallDeltas;
+              if (data.choices[0]) data.choices[0].finish_reason = 'tool_calls';
+            }
+
+            delta.content = clientContent;
+
+            if (SHOW_REASONING && normalizedDelta.reasoning) {
+              delta.reasoning = normalizedDelta.reasoning;
+              delta.reasoning_content = normalizedDelta.reasoning;
+            } else {
+              delete delta.reasoning;
+              delete delta.reasoning_content;
+            }
+          }
+
+          safeWrite(res, `data: ${JSON.stringify(data)}\n\n`);
+        } catch {
+          console.warn('[STREAM] Invalid JSON line:', line.slice(0, 100));
+          safeWrite(res, `data: ${JSON.stringify({
+            error: {
+              message: 'Upstream sent malformed chunk',
+              type: 'stream_parse_error',
+              details: line.slice(0, 100)
+            }
+          })}\n\n`);
+        }
+      };
+
+      upstreamStream.on('data', chunk => {
+        buffer += decoder.write(chunk);
+
+        if (buffer.length > MAX_BUFFER_SIZE) {
+          console.error('[STREAM] Buffer overflow, destroying connection');
+          safeWrite(res, `data: ${JSON.stringify(s);
     const fullRequest = { ...baseRequest, model, ...reasoningPayload };
 
     if (DEBUG_MODE) {
